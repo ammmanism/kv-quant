@@ -7,9 +7,9 @@ from dataclasses import dataclass
 
 import torch
 
-from kv_quant.cache import HybridPagedKVCache
 from kv_quant.config import CacheConfig, QuantConfig
 from kv_quant.hadamard import hadamard_transform
+from kv_quant.hf_cache import KVQuantCache
 
 
 @dataclass
@@ -17,7 +17,7 @@ class WrappedModelOutput:
     """Output from a wrapped model forward pass."""
 
     logits: torch.Tensor
-    past_kv: HybridPagedKVCache | None = None
+    past_kv: KVQuantCache | None = None
 
 
 class KVQuantWrapper:
@@ -32,7 +32,7 @@ class KVQuantWrapper:
         self.model = model
         self.quant_config = quant_config
         self.cache_config = cache_config
-        self.cache: HybridPagedKVCache | None = None
+        self.cache: KVQuantCache | None = None
         self.head_schedule: list[dict] | None = None
         self._original_forward: dict[str, Callable] = {}
         self._hooks: list[torch.utils.hooks.RemovableHandle] = []
@@ -85,25 +85,11 @@ class KVQuantWrapper:
         return [int(h["assigned_k_bits"]) for h in self.head_schedule]
 
     def _patch_attention(self) -> None:
-        for name, module in self.model.named_modules():
-            if not isinstance(module, torch.nn.Linear):
-                continue
-            if not any(tag in name for tag in ("q_proj", "k_proj", "v_proj")):
-                continue
-            self._original_forward[name] = module.forward
+        """No projection hooks: KVQuantCache owns rotation and quantization.
 
-            def make_hook(mod_name: str):
-                def hook(
-                    module: torch.nn.Module, inputs: tuple, output: torch.Tensor
-                ) -> torch.Tensor:
-                    if "k_proj" in mod_name or "q_proj" in mod_name:
-                        output = self.hadamard_hook(output)
-                    return output
-
-                return hook
-
-            handle = module.register_forward_hook(make_hook(name))
-            self._hooks.append(handle)
+        The old hook rotated Q/K before RoPE; the cache applies the seeded
+        Walsh-Hadamard rotation after RoPE instead.
+        """
 
     def _unpatch_attention(self) -> None:
         for handle in self._hooks:
@@ -116,7 +102,7 @@ class KVQuantWrapper:
         self,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        past_kv: HybridPagedKVCache | None = None,
+        past_kv: KVQuantCache | None = None,
         **kwargs,
     ) -> WrappedModelOutput:
         """Forward pass, lazily using a hybrid cache when quantization is enabled."""
@@ -125,8 +111,13 @@ class KVQuantWrapper:
             return WrappedModelOutput(logits=out.logits if hasattr(out, "logits") else out)
 
         if self.cache is None:
-            self.cache = past_kv or HybridPagedKVCache(self.quant_config, self.cache_config)
-        out = self.model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
+            self.cache = past_kv or KVQuantCache(self.quant_config)
+        out = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            past_key_values=self.cache,
+            **kwargs,
+        )
         return WrappedModelOutput(
             logits=out.logits if hasattr(out, "logits") else out,
             past_kv=self.cache,
